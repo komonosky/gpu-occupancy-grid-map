@@ -37,12 +37,17 @@ class OccupancyGrid2D {
         double resolution_;             // Size of each cell in meters
         Point2D origin_;                // World coordinates (meters)of the bottom left corner of cell (0,0)
         std::vector<int8_t> data_;      // Flattened row-major grid storage
+        std::vector<float> log_odds_;
+
+        static constexpr float HIT_UPDATE = 0.85f;
+        static constexpr float FREE_UPDATE = -0.40f;
 
     public:
         OccupancyGrid2D(uint32_t width, uint32_t height, double resolution, Point2D origin)
             : width_(width), height_(height), resolution_(resolution), origin_(origin) {
             // Initialize the map entirely as unknown
             data_.resize(width_ * height_, CellState::UNKNOWN);
+            log_odds_.assign(data_.size(), 0.0f);
         }
 
         // Convert world position (meters) to 1D data array index
@@ -152,6 +157,9 @@ class OccupancyGrid2D {
 
             double t = 0.0;
 
+            // Valid indices are smaller than data_.size().
+            std::size_t previous_index = data_.size();
+
             while (true) {
                 const double x = robot.position.x + t * dx;
                 const double y = robot.position.y + t * dy;
@@ -164,11 +172,18 @@ class OccupancyGrid2D {
                 // A hit makes only the endpoint cell occupied
                 // Check this before applying any free-space update
                 if (reading.hit && endpoint_inside && gx == end_gx && gy == end_gy) {
-                    setCellState(gx, gy, CellState::OCCUPIED);
+                    log_odds_[getIndex(gx, gy)] += HIT_UPDATE;
                     return;
                 }
 
-                setCellState(gx, gy, CellState::FREE);
+                // Update each distinct cell only once per beam
+                // Counting every sample would make confidence depend on step size
+                const size_t index = getIndex(gx, gy);
+
+                if (index != previous_index) {
+                    log_odds_[index] += FREE_UPDATE;
+                    previous_index = index;
+                }
 
                 // No hit: finish after processing the range endpoint
                 if (t >= reading.range) {
@@ -186,12 +201,27 @@ class OccupancyGrid2D {
                 return;
             }
 
-            const double angle_increment = 2.0 * std::cos(-1.0) / readings.size();
+            const double angle_increment = 2.0 * std::acos(-1.0) / readings.size();
 
             for (size_t i = 0; i < readings.size(); ++i) {
                 const double beam_angle = i * angle_increment;
 
                 integrate_beam(recorded.pose, beam_angle, readings[i]);
+            }
+        }
+
+        // Convert evidence into displayed states
+        void refresh_states() {
+            constexpr float threshold = 0.20f;
+
+            for (std::size_t i = 0; i < log_odds_.size(); ++i) {
+                if (log_odds_[i] > threshold) {
+                    data_[i] = CellState::OCCUPIED;
+                } else if (log_odds_[i] < -threshold) {
+                    data_[i] = CellState::FREE;
+                } else {
+                    data_[i] = CellState::UNKNOWN;
+                }
             }
         }
 };
@@ -320,9 +350,13 @@ int main()
 
     // CPU occupancy mapper
     OccupancyGrid2D estimated_map(h, w, res, {0.0, 0.0});
-    estimated_map.integrate_scan(dataset[0]);
     
-    std::cout << "GEstimated map after one scan:\n";
+    for (auto &recorded : dataset) {
+        estimated_map.integrate_scan(recorded);
+    }
+
+    estimated_map.refresh_states();
+    std::cout << "Estimated map after one scan:\n";
     estimated_map.visualize();
 
     return 0;
