@@ -129,6 +129,71 @@ class OccupancyGrid2D {
                 t = std::min(t + step, max_range);
             }
         }
+
+        void integrate_beam(const Pose2D &robot, double beam_angle, const LidarReading &reading) {
+            /*
+                1. Calculate the beam direction using robot.heading + beam_angle.
+                2. Calculate its endpoint using reading.range.
+                3. Walk from the robot toward that endpoint.
+                4. Mark cells before the endpoint cell as FREE.
+                5. If reading.hit is true, mark the endpoint cell OCCUPIED.
+                6. Leave everything beyond the measurement unchanged.
+            */
+            double step = resolution_ * 0.1;
+            double angle = robot.heading + beam_angle;
+            double dx = std::cos(angle);
+            double dy = std::sin(angle);
+
+            double endpoint_x = robot.position.x + reading.range * dx;
+            double endpoint_y = robot.position.y + reading.range * dy;
+
+            uint32_t end_gx = 0, end_gy = 0;
+            const bool endpoint_inside = worldToGrid(endpoint_x, endpoint_y, end_gx, end_gy);
+
+            double t = 0.0;
+
+            while (true) {
+                const double x = robot.position.x + t * dx;
+                const double y = robot.position.y + t * dy;
+
+                uint32_t gx, gy;
+                if (!worldToGrid(x, y, gx, gy)) {
+                    return;
+                }
+
+                // A hit makes only the endpoint cell occupied
+                // Check this before applying any free-space update
+                if (reading.hit && endpoint_inside && gx == end_gx && gy == end_gy) {
+                    setCellState(gx, gy, CellState::OCCUPIED);
+                    return;
+                }
+
+                setCellState(gx, gy, CellState::FREE);
+
+                // No hit: finish after processing the range endpoint
+                if (t >= reading.range) {
+                    return;
+                }
+
+                t = std::min(t + step, reading.range);
+            }
+        }
+
+        void integrate_scan(const RecordedScan &recorded) {
+            const auto &readings = recorded.readings;
+
+            if (readings.empty()) {
+                return;
+            }
+
+            const double angle_increment = 2.0 * std::cos(-1.0) / readings.size();
+
+            for (size_t i = 0; i < readings.size(); ++i) {
+                const double beam_angle = i * angle_increment;
+
+                integrate_beam(recorded.pose, beam_angle, readings[i]);
+            }
+        }
 };
 
 // beam_count must be positive
@@ -253,8 +318,12 @@ int main()
         std::cerr << "Failed to export scan dataset\n";
     }
 
-    std::cout << "Generated 2D Occupancy Grid Map:\n";
-    map.visualize();
+    // CPU occupancy mapper
+    OccupancyGrid2D estimated_map(h, w, res, {0.0, 0.0});
+    estimated_map.integrate_scan(dataset[0]);
+    
+    std::cout << "GEstimated map after one scan:\n";
+    estimated_map.visualize();
 
     return 0;
 }
