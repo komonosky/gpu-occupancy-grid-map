@@ -19,6 +19,11 @@ struct LidarReading {
     bool hit;
 };
 
+struct RecordedScan {
+    Pose2D pose;
+    std::vector<LidarReading> readings;
+};
+
 enum CellState : int8_t {
     FREE = 0,
     OCCUPIED = 100,
@@ -148,34 +153,50 @@ std::vector<LidarReading> simulate_scan(OccupancyGrid2D &world, Pose2D &robot, i
 }
 
 // Convert each reading back into a world position and export to CSV
-bool export_data(const std::vector<LidarReading> &scan, const Pose2D &robot, const std::string &filename)
+bool export_data(const std::vector<RecordedScan> &dataset, const std::string &filename)
 {
-    if (scan.empty()) {
-        return false;
-    }
-
-    int num_beams = scan.size();
-    const double pi = std::acos(-1.0);
-    const double angle_increment = 2.0 * pi / num_beams;
-
     std::ofstream csvFile(filename);
     if (!csvFile.is_open()) {
         std::cerr << "Error opening CSV file\n";
         return false;
     }
 
-    csvFile << "Beam Angle" << "," << "Range" << "," << "Hit" << "," << "X endpoint" << "," << "Y endpoint" << "\n";
+    csvFile << "Scan ID,Robot X,Robot Y,Robot Heading,Beam Angle,Range,Hit,X endpoint,Y endpoint\n";
     csvFile << std::setprecision(std::numeric_limits<double>::max_digits10);
 
-    for (int i = 0; i < num_beams; ++i) {
-        double beam_angle = i * angle_increment;
-        double world_angle = robot.heading + beam_angle;
+    // Iterate over RecordedScans
+    for (std::size_t scan_id = 0; scan_id < dataset.size(); ++scan_id) {
+        const RecordedScan &recorded = dataset[scan_id];
+        const Pose2D &robot = recorded.pose;
+        const auto &readings = recorded.readings;
 
-        double endpoint_x = robot.position.x + scan[i].range * std::cos(world_angle);
-        double endpoint_y = robot.position.y +scan[i].range * std::sin(world_angle);
+        if (readings.empty()) {
+            continue;
+        }
 
-        csvFile << beam_angle << "," << scan[i].range << "," << scan[i].hit << "," << endpoint_x << "," << endpoint_y << "\n";
+        const double angle_increment = 2.0 * std::acos(-1.0) / readings.size();
+
+        for (std::size_t i = 0; i < readings.size(); ++i) {
+            double beam_angle = i * angle_increment;
+            double world_angle = robot.heading + beam_angle;
+
+            double endpoint_x = robot.position.x + readings[i].range * std::cos(world_angle);
+            double endpoint_y = robot.position.y +readings[i].range * std::sin(world_angle);
+
+            csvFile << scan_id << ","
+                    << robot.position.x << ","
+                    << robot.position.y << ","
+                    << robot.heading << ","
+                    << beam_angle << ","
+                    << readings[i].range << ","
+                    << readings[i].hit << ","
+                    << endpoint_x << ","
+                    << endpoint_y << "\n";
+        }
     }
+
+    csvFile.close();
+    return static_cast<bool>(csvFile);
 }
 
 int main()
@@ -211,17 +232,26 @@ int main()
     const int beam_count = 360;
     const double max_range = 10.0;
 
-    std::vector<LidarReading> scan = simulate_scan(map, robot, beam_count, max_range);
+    const double pi = std::acos(-1.0);
+    std::vector<Pose2D> poses = {
+        {{2.5, 2.5}, 0.0},
+        {{7.5, 2.5}, pi / 2.0},
+        {{7.5, 7.5}, pi},
+        {{2.5, 7.5}, -pi / 2.0}
+    };
 
-    std::cout << std::boolalpha;
+    std::vector<RecordedScan> dataset;
 
-    for (int i: {0, 90, 180, 270}) {
-        std::cout << "Beam " << i
-                  << ": range=" << scan[i].range
-                  << " m, hit=" << scan[i].hit << "\n";
+    for (auto &pose : poses) {
+        dataset.push_back({
+            pose,
+            simulate_scan(map, pose, beam_count, max_range)
+        });
     }
-    
-    export_data(scan, robot, "scan_data.csv");
+
+    if (!export_data(dataset, "scan_data.csv")) {
+        std::cerr << "Failed to export scan dataset\n";
+    }
 
     std::cout << "Generated 2D Occupancy Grid Map:\n";
     map.visualize();
