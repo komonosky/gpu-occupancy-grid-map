@@ -1,0 +1,153 @@
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+
+#include "kernel.h"
+
+void check(cudaError_t status) 
+{
+    if (status != cudaSuccess) {
+        std::cerr << cudaGetErrorString(status) << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+__device__ bool world_to_grid(double wx, double wy, uint32_t &gx, uint32_t &gy, GridSpec grid)
+{
+    const double cell_x = (wx - grid.origin.x) / grid.resolution;
+    const double cell_y = (wy - grid.origin.y) / grid.resolution;
+
+    // Check both bounds before converting to unsigned cell coordinates.
+    if (!(cell_x >= 0.0 && cell_x < grid.width &&
+          cell_y >= 0.0 && cell_y < grid.height)) {
+        return false;
+    }
+
+    gx = static_cast<std::uint32_t>(cell_x);
+    gy = static_cast<std::uint32_t>(cell_y);
+    return true;
+}
+
+__device__ std::size_t grid_index(std::uint32_t gx, std::uint32_t gy, std::uint32_t width)
+{
+    return static_cast<std::size_t>(gy) * width + gx;
+}
+
+// This first version processes one beam, launched with <<<1, 1>>>.
+__global__ void integrate_beams_kernel(GridSpec grid, const BeamInput* beams, std::size_t beam_count, float* scores) 
+{
+    constexpr float HIT_UPDATE = 0.85f;
+    constexpr float FREE_UPDATE = -0.40f;
+
+    const std::size_t beam_id = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (beam_id >= beam_count) {
+        return;
+    }
+
+    const BeamInput beam = beams[beam_id];
+
+    const double step = grid.resolution * 0.1;
+    const double dx = cos(beam.world_angle);
+    const double dy = sin(beam.world_angle);
+
+    const double endpoint_x = beam.start.x + beam.range * dx;
+    const double endpoint_y = beam.start.y + beam.range * dy;
+    std::uint32_t end_gx = 0, end_gy = 0;
+    const bool endpoint_inside =
+        world_to_grid(endpoint_x, endpoint_y, end_gx, end_gy, grid);
+
+    const std::size_t cell_count =
+        static_cast<std::size_t>(grid.width) * grid.height;
+    std::size_t previous_index = cell_count;
+    double t = 0.0;
+
+    while (true) {
+        const double x = beam.start.x + t * dx;
+        const double y = beam.start.y + t * dy;
+        std::uint32_t gx, gy;
+        if (!world_to_grid(x, y, gx, gy, grid)) {
+            return;
+        }
+
+        const std::size_t index = grid_index(gx, gy, grid.width);
+
+        // Endpoint cells receive only occupied evidence from this beam.
+        if (beam.hit && endpoint_inside && gx == end_gx && gy == end_gy) {
+            atomicAdd(&scores[index], HIT_UPDATE);
+            return;
+        }
+
+        // Several distance samples may belong to the same cell.
+        if (index != previous_index) {
+            atomicAdd(&scores[index], FREE_UPDATE);
+            previous_index = index;
+        }
+
+        if (t >= beam.range) {
+            return;
+        }
+        t = fmin(t + step, beam.range);
+    }
+}
+
+std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInput>& beams)
+{
+    if (grid.width == 0 || grid.height == 0 ||
+        !std::isfinite(grid.resolution) || grid.resolution <= 0.0 ||
+        !std::isfinite(grid.origin.x) || !std::isfinite(grid.origin.y)) {
+        throw std::invalid_argument("Grid dimensions and resolution must be positive; geometry must be finite.");
+    }
+    
+    // Validate each beam before allocating GPU memory.
+    for (const BeamInput& beam : beams) {
+        if (!std::isfinite(beam.start.x) ||
+            !std::isfinite(beam.start.y) ||
+            !std::isfinite(beam.world_angle) ||
+            !std::isfinite(beam.range) || beam.range < 0.0) {
+            throw std::invalid_argument(
+                "Beam geometry must be finite and range nonnegative."
+            );
+        }
+    }
+
+    std::vector<float> scores(
+        static_cast<std::size_t>(grid.width) * grid.height, 0.0f
+    );
+
+    // An empty batch produces an unchanged, zero-evidence map
+    if (beams.empty()) {
+        return scores;
+    }
+
+    const std::size_t score_bytes = scores.size() * sizeof(float);
+    const std::size_t beam_bytes = beams.size() * sizeof(BeamInput);
+
+    // Allocate and zero the evidence grid once for this batch
+    float* device_scores = nullptr;
+    check(cudaMalloc(&device_scores, score_bytes));
+    check(cudaMemset(device_scores, 0, score_bytes));
+
+    // Allocate memory for the beams array and copy the beams into it
+    BeamInput* device_beams = nullptr;
+    check(cudaMalloc(&device_beams, beam_bytes));
+    check(cudaMemcpy(device_beams, beams.data(), beam_bytes, cudaMemcpyHostToDevice));
+
+    // Launch one thread per beam, rounding up to whole blocks
+    constexpr int threads_per_block = 128;
+    const int block_count = static_cast<int>((beams.size() + threads_per_block - 1) / threads_per_block);
+
+    integrate_beams_kernel<<<block_count, threads_per_block>>>(grid, device_beams, beams.size(), device_scores);
+
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+
+    // Retrieve the accumulated evidence
+    check(cudaMemcpy(scores.data(), device_scores, score_bytes, cudaMemcpyDeviceToHost));
+    check(cudaFree(device_beams));
+    check(cudaFree(device_scores));
+    return scores;
+}

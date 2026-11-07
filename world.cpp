@@ -356,9 +356,10 @@ int main()
     }
 
     estimated_map.refresh_states();
-    std::cout << "Estimated map after one scan:\n";
+    std::cout << "Estimated map after scans:\n";
     estimated_map.visualize();
 
     return 0;
 }
+
 
