@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <chrono>
 
 #include "point2d.h"
 #include "kernel.h"
@@ -350,7 +351,7 @@ int main()
         });
     }
 
-    // GPU wrapper
+    // GPU wrapper -----------------------------------------
     const auto& scan = dataset.front();
     const auto& reading = scan.readings.front();
 
@@ -383,22 +384,40 @@ int main()
         }
     }
 
-    const auto gpu_scores = integrate_beams_gpu(grid, beams);
+    float kernel_ms = 0.0f;
+
+    (void)integrate_beams_gpu(grid, beams, kernel_ms);     // Warm-up call
+
+    const auto gpu_start = std::chrono::steady_clock().now();
+
+    const auto gpu_scores = integrate_beams_gpu(grid, beams, kernel_ms);
+
+    const auto gpu_stop = std::chrono::steady_clock().now();
+
+    double gpu_total_ms = std::chrono::duration<double, std::milli>(gpu_stop - gpu_start).count();
 
     std::cout << "Integrated " << beams.size() << " beams\n";
 
-    // end GPU wrapper
+    // end GPU wrapper -------------------------------------
 
     if (!export_data(dataset, "scan_data.csv")) {
         std::cerr << "Failed to export scan dataset\n";
     }
 
-    // CPU occupancy mapper
+    // CPU occupancy mapper --------------------------------
+    
+
+    const auto cpu_start = std::chrono::steady_clock().now();
+
     OccupancyGrid2D estimated_map(h, w, res, {0.0, 0.0});
     
     for (const RecordedScan &recorded : dataset) {
         estimated_map.integrate_scan(recorded);
     }
+
+    const auto cpu_stop = std::chrono::steady_clock().now();
+
+    const double cpu_ms = std::chrono::duration<double, std::milli>(cpu_stop - cpu_start).count();
 
     const auto& cpu_scores = estimated_map.log_odds();
 
@@ -425,9 +444,17 @@ int main()
     std::cout << "Maximum evidence difference: " << max_error << '\n';
     std::cout << "Cells outside tolerance: " << mismatches << '\n';
 
+    std::cout << "CPU total time: " << cpu_ms << " ms\n";
+    std::cout << "GPU total time: " << gpu_total_ms << " ms\n";
+    std::cout << "Kernel time: " << kernel_ms << " ms\n";
+    std::cout << "Total speedup = " << cpu_ms / gpu_total_ms << "x\n";
+    std::cout << "Compute speedup = " << cpu_ms / kernel_ms << "x\n";
+
     estimated_map.refresh_states();
     std::cout << "Estimated map after scans:\n";
     estimated_map.visualize();
+
+    // To run: nvcc -O2 -std=c++17 gpu_world.cpp kernel.cu -o occupancy_gpu
 
     return 0;
 }

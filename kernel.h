@@ -17,4 +17,4 @@ struct BeamInput {
     bool hit;
 };
 
-std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInput>& beams);
+std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInput>& beams, float &kernel_ms);

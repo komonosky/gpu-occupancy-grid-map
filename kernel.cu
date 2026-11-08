@@ -94,7 +94,7 @@ __global__ void integrate_beams_kernel(GridSpec grid, const BeamInput* beams, st
     }
 }
 
-std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInput>& beams)
+std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInput>& beams, float &kernel_ms)
 {
     if (grid.width == 0 || grid.height == 0 ||
         !std::isfinite(grid.resolution) || grid.resolution <= 0.0 ||
@@ -140,10 +140,22 @@ std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInpu
     constexpr int threads_per_block = 128;
     const int block_count = static_cast<int>((beams.size() + threads_per_block - 1) / threads_per_block);
 
+    cudaEvent_t start, stop;
+    check(cudaEventCreate(&start));
+    check(cudaEventCreate(&stop));
+
+    check(cudaEventRecord(start));
+
     integrate_beams_kernel<<<block_count, threads_per_block>>>(grid, device_beams, beams.size(), device_scores);
 
     check(cudaGetLastError());
+    check(cudaEventRecord(stop));
     check(cudaDeviceSynchronize());
+
+    check(cudaEventElapsedTime(&kernel_ms, start, stop));
+
+    check(cudaEventDestroy(start));
+    check(cudaEventDestroy(stop));
 
     // Retrieve the accumulated evidence
     check(cudaMemcpy(scores.data(), device_scores, score_bytes, cudaMemcpyDeviceToHost));
