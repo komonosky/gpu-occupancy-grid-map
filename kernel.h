@@ -12,7 +12,7 @@ struct GridSpec {
 
 struct BeamInput {
     Point2D start;
-    double world_angle;     // Robot heading + relative beam angle
+    double dx, dy;
     double range;
     bool hit;
 };

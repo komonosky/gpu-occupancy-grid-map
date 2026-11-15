@@ -137,7 +137,7 @@ class OccupancyGrid2D {
             }
         }
 
-        void integrate_beam(const Pose2D &robot, double beam_angle, const LidarReading &reading) {
+        void integrate_beam(const BeamInput& beam) {
             /*
                 1. Calculate the beam direction using robot.heading + beam_angle.
                 2. Calculate its endpoint using reading.range.
@@ -147,12 +147,11 @@ class OccupancyGrid2D {
                 6. Leave everything beyond the measurement unchanged.
             */
             double step = resolution_ * 0.1;
-            double angle = robot.heading + beam_angle;
-            double dx = std::cos(angle);
-            double dy = std::sin(angle);
+            double dx = beam.dx;
+            double dy = beam.dy;
 
-            double endpoint_x = robot.position.x + reading.range * dx;
-            double endpoint_y = robot.position.y + reading.range * dy;
+            double endpoint_x = beam.start.x + beam.range * dx;
+            double endpoint_y = beam.start.y + beam.range * dy;
 
             uint32_t end_gx = 0, end_gy = 0;
             const bool endpoint_inside = worldToGrid(endpoint_x, endpoint_y, end_gx, end_gy);
@@ -163,52 +162,34 @@ class OccupancyGrid2D {
             std::size_t previous_index = data_.size();
 
             while (true) {
-                const double x = robot.position.x + t * dx;
-                const double y = robot.position.y + t * dy;
+                const double x = beam.start.x + t * dx;
+                const double y = beam.start.y + t * dy;
 
                 uint32_t gx, gy;
                 if (!worldToGrid(x, y, gx, gy)) {
                     return;
                 }
 
-                // A hit makes only the endpoint cell occupied
-                // Check this before applying any free-space update
-                if (reading.hit && endpoint_inside && gx == end_gx && gy == end_gy) {
-                    log_odds_[getIndex(gx, gy)] += HIT_UPDATE;
+                const std::size_t index = getIndex(gx, gy);
+
+                // A hit endpoint gets occupied evidence only
+                if (beam.hit && endpoint_inside && gx == end_gx && gy == end_gy) {
+                    log_odds_[index] += HIT_UPDATE;
                     return;
                 }
 
-                // Update each distinct cell only once per beam
-                // Counting every sample would make confidence depend on step size
-                const size_t index = getIndex(gx, gy);
-
+                // Apply free evidence once per cell beam
                 if (index != previous_index) {
                     log_odds_[index] += FREE_UPDATE;
                     previous_index = index;
                 }
 
                 // No hit: finish after processing the range endpoint
-                if (t >= reading.range) {
+                if (t >= beam.range) {
                     return;
                 }
 
-                t = std::min(t + step, reading.range);
-            }
-        }
-
-        void integrate_scan(const RecordedScan &recorded) {
-            const auto &readings = recorded.readings;
-
-            if (readings.empty()) {
-                return;
-            }
-
-            const double angle_increment = 2.0 * std::acos(-1.0) / readings.size();
-
-            for (size_t i = 0; i < readings.size(); ++i) {
-                const double beam_angle = i * angle_increment;
-
-                integrate_beam(recorded.pose, beam_angle, readings[i]);
+                t = std::min(t + step, beam.range);
             }
         }
 
@@ -301,34 +282,50 @@ bool export_data(const std::vector<RecordedScan> &dataset, const std::string &fi
     return static_cast<bool>(csvFile);
 }
 
+// Expects a nonempty vector
+double median(std::vector<double> values)
+{
+    std::sort(values.begin(), values.end());
+
+    const std::size_t middle = values.size() / 2;
+
+    if (values.size() % 2 == 0) {
+        return (values[middle - 1] + values[middle]) / 2.0;
+    }
+
+    return values[middle];
+}
+
 int main()
 {
     // Define a 10x10 map, 1.0 meter resolution, origin at (0.0, 0.0)
-    uint32_t h = 10;
-    uint32_t w = 10;
-    double res = 1.0;
+    uint32_t h = 50;
+    uint32_t w = 50;
+    double res = 0.2;
     OccupancyGrid2D map(h, w, res, {0.0, 0.0});
 
     // Robot setup
     Pose2D robot{{2.5, 2.5}, 0.0};      // Places the robot at the center of cell (2, 2)
 
-    // Ground-truth world. Start with free space
-    for (uint32_t y = 0; y < w; ++y) {
-        for (uint32_t x = 0; x < h; ++x) {
-            map.setCellState(x, y, CellState::FREE);
+    const double world_width = w * res;
+    const double world_height = h * res;
+    constexpr double wall_thickness = 1.0;  // meters
+
+    for (std::uint32_t gy = 0; gy < h; ++gy) {
+        for (std::uint32_t gx = 0; gx < w; ++gx) {
+            // Cell center in meters, assuming map origin is (0,0)
+            const double x = (gx + 0.5) * res;
+            const double y = (gy + 0.5) * res;
+
+            const bool wall = x < wall_thickness || x >=world_width - wall_thickness ||
+                              y < wall_thickness || y >= world_height - wall_thickness;
+
+            const bool obstacle = x >= 5.0 && x < 6.0 && 
+                                  y >= 5.0 && y < 6.0;
+
+            map.setCellState(gx, gy, (wall || obstacle) ? CellState::OCCUPIED : CellState::FREE);
         }
     }
-
-    // Set boundary walls
-    for (uint32_t i = 0; i < h; ++i) {
-        map.setCellState(i, 0, CellState::OCCUPIED);
-        map.setCellState(i, h - 1, CellState::OCCUPIED);
-        map.setCellState(0, i, CellState::OCCUPIED);
-        map.setCellState(h - 1, i, CellState::OCCUPIED);
-    }
-
-    // Set obstacles
-    map.setCellState(5, 5, CellState::OCCUPIED);
 
     // Scan
     const int beam_count = 360;
@@ -351,21 +348,28 @@ int main()
         });
     }
 
+    constexpr std::size_t replay_count = 100;    // Try 1, 10, 100, 1000
+
+    std::vector<RecordedScan> replayed_dataset;
+    replayed_dataset.reserve(dataset.size() * replay_count);
+
+    for (std::size_t replay = 0; replay < replay_count; ++replay) {
+        replayed_dataset.insert(
+            replayed_dataset.end(),
+            dataset.begin(),
+            dataset.end()
+        );
+    }
+
     // GPU wrapper -----------------------------------------
     const auto& scan = dataset.front();
     const auto& reading = scan.readings.front();
 
     const GridSpec grid{w, h, res, {0.0, 0.0}};
-    const BeamInput beam{
-        scan.pose.position,
-        scan.pose.heading,  // Beam 0 has zero relative angle
-        reading.range,
-        reading.hit
-    };
 
     std::vector<BeamInput> beams;
 
-    for (const RecordedScan& recorded : dataset) {
+    for (const RecordedScan& recorded : replayed_dataset) {
         const auto &readings = recorded.readings;
 
         if (readings.empty()) {
@@ -373,30 +377,20 @@ int main()
         }
 
         const double angle_increment = 2.0 * std::acos(-1.0) / readings.size();
-
+        
         for (std::size_t i = 0; i < readings.size(); ++i) {
+            const double angle = recorded.pose.heading + i * angle_increment;
+
             beams.push_back({
                 recorded.pose.position,
-                recorded.pose.heading + i * angle_increment,
+                //recorded.pose.heading + i * angle_increment,
+                std::cos(angle),
+                std::sin(angle),
                 readings[i].range,
                 readings[i].hit
             });
         }
     }
-
-    float kernel_ms = 0.0f;
-
-    (void)integrate_beams_gpu(grid, beams, kernel_ms);     // Warm-up call
-
-    const auto gpu_start = std::chrono::steady_clock().now();
-
-    const auto gpu_scores = integrate_beams_gpu(grid, beams, kernel_ms);
-
-    const auto gpu_stop = std::chrono::steady_clock().now();
-
-    double gpu_total_ms = std::chrono::duration<double, std::milli>(gpu_stop - gpu_start).count();
-
-    std::cout << "Integrated " << beams.size() << " beams\n";
 
     // end GPU wrapper -------------------------------------
 
@@ -406,57 +400,89 @@ int main()
 
     // CPU occupancy mapper --------------------------------
     
+    constexpr int warmup_runs = 3;
+    constexpr int measured_runs = 20;
 
-    const auto cpu_start = std::chrono::steady_clock().now();
-
-    OccupancyGrid2D estimated_map(h, w, res, {0.0, 0.0});
+    std::vector<double> cpu_times;
+    std::vector<double> gpu_times;
+    std::vector<double> kernel_times;
     
-    for (const RecordedScan &recorded : dataset) {
-        estimated_map.integrate_scan(recorded);
-    }
+    std::cout << "Scans per batch: " << replayed_dataset.size()
+              << ", beams per batch: " << beams.size() << "\n";
 
-    const auto cpu_stop = std::chrono::steady_clock().now();
+    for (int run = 0; run < warmup_runs + measured_runs; ++run) {
+        // CPU: fresh map for every repetition
+        const auto cpu_start = std::chrono::steady_clock().now();
 
-    const double cpu_ms = std::chrono::duration<double, std::milli>(cpu_stop - cpu_start).count();
+        OccupancyGrid2D estimated_map(w, h, res, {0.0, 0.0});
 
-    const auto& cpu_scores = estimated_map.log_odds();
+        for (const BeamInput& beam : beams) {
+            estimated_map.integrate_beam(beam);
+        }
 
-    if (cpu_scores.size() != gpu_scores.size()) {
-        std::cerr << "CPU and GPU grid sizes differ\n";
-    }
+        const auto cpu_stop = std::chrono::steady_clock().now();
 
-    constexpr float tolerance = 1e-3f;
-    float max_error = 0.0f;
-    std::size_t mismatches = 0;
+        // GPU: the wrapper creates a fresh map
+        float kernel_ms = 0.0f;
+        const auto gpu_start = std::chrono::steady_clock().now();
 
-    for (std::size_t i = 0; i < cpu_scores.size(); ++i) {
-        const float error = std::abs(cpu_scores[i] - gpu_scores[i]);
-        max_error = std::max(max_error, error);
+        const auto gpu_scores = integrate_beams_gpu(grid, beams, kernel_ms);
 
-        if (error > tolerance) {
-            ++mismatches;
-            std::cout << "Cell (" << i % w << ", " << i / w << ")"
-                      << ": CPU=" << cpu_scores[i]
-                      << ": GPU=" << gpu_scores[i] << "\n";
+        const auto gpu_stop = std::chrono::steady_clock().now();
+
+        const double cpu_ms = std::chrono::duration<double, std::milli>(cpu_stop - cpu_start).count();
+        const double gpu_ms = std::chrono::duration<double, std::milli>(gpu_stop - gpu_start).count();
+
+        // CPU/GPU Correctness comparison
+        // Both timers have stopped, so validation isn't timed
+        const auto& cpu_scores = estimated_map.log_odds();
+
+        if (cpu_scores.size() != gpu_scores.size()) {
+            std::cerr << "CPU and GPU grid sizes differ\n";
+        }
+
+        constexpr float tolerance = 1e-3f;
+        float max_error = 0.0f;
+        std::size_t mismatches = 0;
+
+        for (std::size_t i = 0; i < cpu_scores.size(); ++i) {
+            const float error = std::abs(cpu_scores[i] - gpu_scores[i]);
+            max_error = std::max(max_error, error);
+
+            if (error > tolerance) {
+                ++mismatches;
+                std::cout << "Cell (" << i % w << ", " << i / w << ")"
+                        << ": CPU=" << cpu_scores[i]
+                        << ": GPU=" << gpu_scores[i] << "\n";
+            }
+        }
+
+        std::cout << "Maximum evidence difference: " << max_error << '\n';
+        std::cout << "Cells outside tolerance: " << mismatches << '\n';
+
+        if (run >= warmup_runs) {
+            cpu_times.push_back(cpu_ms);
+            gpu_times.push_back(gpu_ms);
+            kernel_times.push_back(kernel_ms);
         }
     }
 
-    std::cout << "Maximum evidence difference: " << max_error << '\n';
-    std::cout << "Cells outside tolerance: " << mismatches << '\n';
+    const double cpu_median = median(cpu_times);
+    const double gpu_median = median(gpu_times);
+    const double kernel_median = median(kernel_times);
 
-    std::cout << "CPU total time: " << cpu_ms << " ms\n";
-    std::cout << "GPU total time: " << gpu_total_ms << " ms\n";
-    std::cout << "Kernel time: " << kernel_ms << " ms\n";
-    std::cout << "Total speedup = " << cpu_ms / gpu_total_ms << "x\n";
-    std::cout << "Compute speedup = " << cpu_ms / kernel_ms << "x\n";
+    std::cout << "Median CPU total: " << cpu_median << " ms\n";
+    std::cout << "Median GPU total: " << gpu_median << " ms\n";
+    std::cout << "Median kernel: " << kernel_median << " ms\n";
 
-    estimated_map.refresh_states();
-    std::cout << "Estimated map after scans:\n";
-    estimated_map.visualize();
+    std::cout << "Total speedup: "
+            << cpu_median / gpu_median << "x\n";
 
-    // To run: nvcc -O2 -std=c++17 gpu_world.cpp kernel.cu -o occupancy_gpu
+    std::cout << "Compute speedup: "
+            << cpu_median / kernel_median << "x\n";
 
     return 0;
 }
+
 
 

@@ -20,7 +20,7 @@ from matplotlib.patches import Rectangle
 # Match the current world.cpp geometry, in meters.
 WORLD_WIDTH = 10.0
 WORLD_HEIGHT = 10.0
-CELL_SIZE = 1.0
+CELL_SIZE = 0.2
 OBSTACLES = [(5.0, 5.0, 1.0, 1.0)]
 
 

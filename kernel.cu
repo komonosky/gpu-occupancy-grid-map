@@ -51,11 +51,11 @@ __global__ void integrate_beams_kernel(GridSpec grid, const BeamInput* beams, st
     const BeamInput beam = beams[beam_id];
 
     const double step = grid.resolution * 0.1;
-    const double dx = cos(beam.world_angle);
-    const double dy = sin(beam.world_angle);
+    // const double dx = cos(beam.world_angle);
+    // const double dy = sin(beam.world_angle);
 
-    const double endpoint_x = beam.start.x + beam.range * dx;
-    const double endpoint_y = beam.start.y + beam.range * dy;
+    const double endpoint_x = beam.start.x + beam.range * beam.dx;
+    const double endpoint_y = beam.start.y + beam.range * beam.dy;
     std::uint32_t end_gx = 0, end_gy = 0;
     const bool endpoint_inside =
         world_to_grid(endpoint_x, endpoint_y, end_gx, end_gy, grid);
@@ -66,8 +66,8 @@ __global__ void integrate_beams_kernel(GridSpec grid, const BeamInput* beams, st
     double t = 0.0;
 
     while (true) {
-        const double x = beam.start.x + t * dx;
-        const double y = beam.start.y + t * dy;
+        const double x = beam.start.x + t * beam.dx;
+        const double y = beam.start.y + t * beam.dy;
         std::uint32_t gx, gy;
         if (!world_to_grid(x, y, gx, gy, grid)) {
             return;
@@ -106,7 +106,7 @@ std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInpu
     for (const BeamInput& beam : beams) {
         if (!std::isfinite(beam.start.x) ||
             !std::isfinite(beam.start.y) ||
-            !std::isfinite(beam.world_angle) ||
+            !std::isfinite(beam.dx) || !std::isfinite(beam.dy) ||
             !std::isfinite(beam.range) || beam.range < 0.0) {
             throw std::invalid_argument(
                 "Beam geometry must be finite and range nonnegative."
