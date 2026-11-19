@@ -7,12 +7,55 @@
 
 #include "kernel.h"
 
+struct GpuWorkspace {
+    GridSpec grid;
+    std::size_t beam_capacity;
+    float* device_scores;
+    BeamInput* device_beams;
+    cudaEvent_t start, stop;
+};
+
 void check(cudaError_t status) 
 {
     if (status != cudaSuccess) {
         std::cerr << cudaGetErrorString(status) << '\n';
         std::exit(EXIT_FAILURE);
     }
+}
+
+GpuWorkspace* create_gpu_workspace(GridSpec grid, std::size_t beam_capacity)
+{
+    if (grid.width == 0 || grid.height == 0 ||
+        !std::isfinite(grid.resolution) || grid.resolution <= 0.0 ||
+        !std::isfinite(grid.origin.x) || !std::isfinite(grid.origin.y)) {
+        throw std::invalid_argument("Invalid grid dimensions or geometry.");
+    }
+
+    auto *ws = new GpuWorkspace{};
+    ws->grid = grid;
+    ws->beam_capacity = beam_capacity;
+
+    const std::size_t cell_count = static_cast<std::size_t>(grid.width) * grid.height;
+    check(cudaMalloc(&ws->device_scores, cell_count * sizeof(float)));
+
+    if (beam_capacity > 0) {
+        check(cudaMalloc(&ws->device_beams, beam_capacity * sizeof(BeamInput)));
+    }
+
+    check(cudaEventCreate(&ws->start));
+    check(cudaEventCreate(&ws->stop));
+    return ws;
+}
+
+void destroy_gpu_workspace(GpuWorkspace* ws)
+{
+    check(cudaEventDestroy(ws->start));
+    check(cudaEventDestroy(ws->stop));
+    if (ws->device_beams) {
+        check(cudaFree(ws->device_beams));
+    }
+    check(cudaFree(ws->device_scores));
+    delete ws;
 }
 
 __device__ bool world_to_grid(double wx, double wy, uint32_t &gx, uint32_t &gy, GridSpec grid)
@@ -51,8 +94,6 @@ __global__ void integrate_beams_kernel(GridSpec grid, const BeamInput* beams, st
     const BeamInput beam = beams[beam_id];
 
     const double step = grid.resolution * 0.1;
-    // const double dx = cos(beam.world_angle);
-    // const double dy = sin(beam.world_angle);
 
     const double endpoint_x = beam.start.x + beam.range * beam.dx;
     const double endpoint_y = beam.start.y + beam.range * beam.dy;
@@ -94,14 +135,11 @@ __global__ void integrate_beams_kernel(GridSpec grid, const BeamInput* beams, st
     }
 }
 
-std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInput>& beams, float &kernel_ms)
-{
-    if (grid.width == 0 || grid.height == 0 ||
-        !std::isfinite(grid.resolution) || grid.resolution <= 0.0 ||
-        !std::isfinite(grid.origin.x) || !std::isfinite(grid.origin.y)) {
-        throw std::invalid_argument("Grid dimensions and resolution must be positive; geometry must be finite.");
+std::vector<float> integrate_beams_gpu(GpuWorkspace& workspace, const std::vector<BeamInput>& beams, float &kernel_ms)
+{   
+    if (beams.size() > workspace.beam_capacity) {
+        throw std::invalid_argument("Beam batch exceeds workspace capacity.");
     }
-    
     // Validate each beam before allocating GPU memory.
     for (const BeamInput& beam : beams) {
         if (!std::isfinite(beam.start.x) ||
@@ -115,7 +153,7 @@ std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInpu
     }
 
     std::vector<float> scores(
-        static_cast<std::size_t>(grid.width) * grid.height, 0.0f
+        static_cast<std::size_t>(workspace.grid.width) * workspace.grid.height, 0.0f
     );
 
     // An empty batch produces an unchanged, zero-evidence map
@@ -127,39 +165,27 @@ std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInpu
     const std::size_t beam_bytes = beams.size() * sizeof(BeamInput);
 
     // Allocate and zero the evidence grid once for this batch
-    float* device_scores = nullptr;
-    check(cudaMalloc(&device_scores, score_bytes));
-    check(cudaMemset(device_scores, 0, score_bytes));
+    check(cudaMemset(workspace.device_scores, 0, score_bytes));
 
     // Allocate memory for the beams array and copy the beams into it
-    BeamInput* device_beams = nullptr;
-    check(cudaMalloc(&device_beams, beam_bytes));
-    check(cudaMemcpy(device_beams, beams.data(), beam_bytes, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(workspace.device_beams, beams.data(), beam_bytes, cudaMemcpyHostToDevice));
 
     // Launch one thread per beam, rounding up to whole blocks
     constexpr int threads_per_block = 128;
     const int block_count = static_cast<int>((beams.size() + threads_per_block - 1) / threads_per_block);
 
-    cudaEvent_t start, stop;
-    check(cudaEventCreate(&start));
-    check(cudaEventCreate(&stop));
+    check(cudaEventRecord(workspace.start));
 
-    check(cudaEventRecord(start));
-
-    integrate_beams_kernel<<<block_count, threads_per_block>>>(grid, device_beams, beams.size(), device_scores);
+    integrate_beams_kernel<<<block_count, threads_per_block>>>(workspace.grid, workspace.device_beams, beams.size(), workspace.device_scores);
 
     check(cudaGetLastError());
-    check(cudaEventRecord(stop));
+    check(cudaEventRecord(workspace.stop));
     check(cudaDeviceSynchronize());
 
-    check(cudaEventElapsedTime(&kernel_ms, start, stop));
-
-    check(cudaEventDestroy(start));
-    check(cudaEventDestroy(stop));
+    check(cudaEventElapsedTime(&kernel_ms, workspace.start, workspace.stop));
 
     // Retrieve the accumulated evidence
-    check(cudaMemcpy(scores.data(), device_scores, score_bytes, cudaMemcpyDeviceToHost));
-    check(cudaFree(device_beams));
-    check(cudaFree(device_scores));
+    check(cudaMemcpy(scores.data(), workspace.device_scores, score_bytes, cudaMemcpyDeviceToHost));
+
     return scores;
 }

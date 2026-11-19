@@ -299,9 +299,9 @@ double median(std::vector<double> values)
 int main()
 {
     // Define a 10x10 map, 1.0 meter resolution, origin at (0.0, 0.0)
-    uint32_t h = 50;
-    uint32_t w = 50;
-    double res = 0.2;
+    uint32_t h = 200;
+    uint32_t w = 200;
+    double res = 0.05;
     OccupancyGrid2D map(h, w, res, {0.0, 0.0});
 
     // Robot setup
@@ -410,6 +410,8 @@ int main()
     std::cout << "Scans per batch: " << replayed_dataset.size()
               << ", beams per batch: " << beams.size() << "\n";
 
+    auto* workspace = create_gpu_workspace(grid, beams.size());
+
     for (int run = 0; run < warmup_runs + measured_runs; ++run) {
         // CPU: fresh map for every repetition
         const auto cpu_start = std::chrono::steady_clock().now();
@@ -426,7 +428,7 @@ int main()
         float kernel_ms = 0.0f;
         const auto gpu_start = std::chrono::steady_clock().now();
 
-        const auto gpu_scores = integrate_beams_gpu(grid, beams, kernel_ms);
+        const auto gpu_scores = integrate_beams_gpu(*workspace, beams, kernel_ms);
 
         const auto gpu_stop = std::chrono::steady_clock().now();
 
@@ -467,6 +469,8 @@ int main()
         }
     }
 
+    destroy_gpu_workspace(workspace);
+
     const double cpu_median = median(cpu_times);
     const double gpu_median = median(gpu_times);
     const double kernel_median = median(kernel_times);
@@ -481,8 +485,14 @@ int main()
     std::cout << "Compute speedup: "
             << cpu_median / kernel_median << "x\n";
 
+    // estimated_map.refresh_states();
+    // std::cout << "Estimated map after scans:\n";
+    // estimated_map.visualize();
+
+    // To run: nvcc -O2 -std=c++17 gpu_world.cpp kernel.cu -o occupancy_gpu
+    // nvcc -O2 -std=c++17 --fmad=false -Xcompiler=-ffp-contract=off gpu_world.cpp kernel.cu -o occupancy_gpu_check
+
     return 0;
 }
-
 
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 #include "point2d.h"
@@ -17,4 +18,9 @@ struct BeamInput {
     bool hit;
 };
 
-std::vector<float> integrate_beams_gpu(GridSpec grid, const std::vector<BeamInput>& beams, float &kernel_ms);
+struct GpuWorkspace;
+
+GpuWorkspace* create_gpu_workspace(GridSpec grid, std::size_t beam_capacity);
+void destroy_gpu_workspace(GpuWorkspace* workspace);
+
+std::vector<float> integrate_beams_gpu(GpuWorkspace& workspace, const std::vector<BeamInput>& beams, float &kernel_ms);
