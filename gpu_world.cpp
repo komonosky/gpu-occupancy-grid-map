@@ -431,12 +431,35 @@ int main()
     const double max_range = 10.0;
 
     const double pi = std::acos(-1.0);
-    std::vector<Pose2D> poses = {
-        {{2.5, 2.5}, 0.0},
-        {{7.5, 2.5}, pi / 2.0},
-        {{7.5, 7.5}, pi},
-        {{2.5, 7.5}, -pi / 2.0}
+    const Point2D corners[] = {
+        {2.5, 2.5},
+        {7.5, 2.5},
+        {7.5, 7.5},
+        {2.5, 7.5}
     };
+
+    constexpr int poses_per_side = 100;
+    std::vector<Pose2D> poses;
+    poses.reserve(4 * poses_per_side);
+
+    for (int side = 0; side < 4; ++side) {
+        const Point2D &start = corners[side];
+        const Point2D &end = corners[(side + 1) % 4];
+
+        const double heading = std::atan2(end.y - start.y, end.x - start.x);
+
+        for (int i = 0; i < poses_per_side; ++i) {
+            const double fraction = static_cast<double>(i) / poses_per_side;
+
+            poses.push_back({
+                {
+                    start.x + fraction * (end.x - start.x),
+                    start.y + fraction * (end.y - start.y)
+                },
+                heading
+            });
+        }
+    }
 
     std::vector<RecordedScan> dataset;
 
@@ -447,7 +470,7 @@ int main()
         });
     }
 
-    constexpr std::size_t replay_count = 100;    // Try 1, 10, 100, 1000
+    constexpr std::size_t replay_count = 1;    // Try 1, 10, 100, 1000
 
     std::vector<RecordedScan> replayed_dataset;
     replayed_dataset.reserve(dataset.size() * replay_count);
