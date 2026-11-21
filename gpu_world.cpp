@@ -395,6 +395,52 @@ double median(std::vector<double> values)
     return values[middle];
 }
 
+bool export_occupancy_grid(
+    const GridSpec& grid,
+    const std::vector<float>& scores,
+    const OccupancyGrid2D& ground_truth,
+    const std::string& filename
+) {
+    const std::size_t cell_count =
+        static_cast<std::size_t>(grid.width) * grid.height;
+    if (scores.size() != cell_count) {
+        return false;
+    }
+
+    std::ofstream file(filename);
+    if (!file) return false;
+
+    file << "Grid X,Grid Y,Width,Height,Resolution,Origin X,Origin Y,"
+            "Log Odds,State,Ground Truth\n";
+    file << std::setprecision(std::numeric_limits<double>::max_digits10);
+
+    // Keep this threshold consistent with refresh_states().
+    constexpr float threshold = 0.20f;
+    for (std::uint32_t gy = 0; gy < grid.height; ++gy) {
+        for (std::uint32_t gx = 0; gx < grid.width; ++gx) {
+            const std::size_t index =
+                static_cast<std::size_t>(gy) * grid.width + gx;
+            const float evidence = scores[index];
+            const int state = evidence > threshold ? CellState::OCCUPIED
+                            : evidence < -threshold ? CellState::FREE
+                            : CellState::UNKNOWN;
+
+            const double x = grid.origin.x + (gx + 0.5) * grid.resolution;
+            const double y = grid.origin.y + (gy + 0.5) * grid.resolution;
+            // Cast int8_t states to int so they are written as numbers, not chars.
+            const int truth = static_cast<int>(ground_truth.getCellStateByWorld(x, y));
+
+            file << gx << ',' << gy << ','
+                 << grid.width << ',' << grid.height << ',' << grid.resolution << ','
+                 << grid.origin.x << ',' << grid.origin.y << ','
+                 << evidence << ',' << state << ',' << truth << '\n';
+        }
+    }
+
+    file.close();
+    return static_cast<bool>(file);
+}
+
 int main()
 {
     // Define a 10x10 map, 1.0 meter resolution, origin at (0.0, 0.0)
@@ -588,6 +634,18 @@ int main()
             cpu_times.push_back(cpu_ms);
             gpu_times.push_back(gpu_ms);
             kernel_times.push_back(kernel_ms);
+        }
+
+        // Export once, after the final measured run
+        if (run == warmup_runs + measured_runs - 1) {
+            if (!export_occupancy_grid(
+                    grid,
+                    gpu_scores,
+                    map,  // Ground-truth world
+                    "occupancy_gpu.csv")) {
+                std::cerr << "Failed to export occupancy grid\n";
+                return 1;
+            }
         }
     }
 
