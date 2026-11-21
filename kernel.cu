@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 #include "kernel.h"
@@ -135,6 +136,100 @@ __global__ void integrate_beams_kernel(GridSpec grid, const BeamInput* beams, st
     }
 }
 
+__global__ void dda_integrate_beams_kernel(GridSpec grid, const BeamInput* beams, std::size_t beam_count, float* scores) {
+    constexpr float HIT_UPDATE = 0.85f;
+    constexpr float FREE_UPDATE = -0.40f;
+
+    const std::size_t beam_id = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (beam_id >= beam_count) {
+        return;
+    }
+
+    const BeamInput beam = beams[beam_id];
+
+    if (beam.dx == 0.0 && beam.dy == 0.0) {
+        return;
+    }
+
+    std::uint32_t start_gx, start_gy;
+            if (!world_to_grid(beam.start.x, beam.start.y, start_gx, start_gy, grid)) {
+                return;  // The current project's robot always starts inside the grid.
+            }
+
+    int gx = static_cast<int>(start_gx);
+    int gy = static_cast<int>(start_gy);
+    const int step_x = (beam.dx > 0.0) - (beam.dx < 0.0);
+    const int step_y = (beam.dy > 0.0) - (beam.dy < 0.0);
+
+    const double endpoint_x = beam.start.x + beam.range * beam.dx;
+    const double endpoint_y = beam.start.y + beam.range * beam.dy;
+    std::uint32_t end_gx = 0, end_gy = 0;
+    const bool endpoint_inside =
+        world_to_grid(endpoint_x, endpoint_y, end_gx, end_gy, grid);
+
+    const double infinity = INFINITY;
+    double t_max_x = infinity, t_max_y = infinity;
+    double t_delta_x = infinity, t_delta_y = infinity;
+
+    if (step_x != 0) {
+        const double boundary_x =
+            grid.origin.x + (gx + (step_x > 0 ? 1 : 0)) * grid.resolution;
+        t_max_x = (boundary_x - beam.start.x) / beam.dx;
+        t_delta_x = grid.resolution / std::abs(beam.dx);
+        if (t_max_x < 0.0) t_max_x = 0.0;
+    }
+    if (step_y != 0) {
+        const double boundary_y =
+            grid.origin.y + (gy + (step_y > 0 ? 1 : 0)) * grid.resolution;
+        t_max_y = (boundary_y - beam.start.y) / beam.dy;
+        t_delta_y = grid.resolution / std::abs(beam.dy);
+        if (t_max_y < 0.0) t_max_y = 0.0;
+    }
+
+    double t_enter = 0.0;
+
+    while (gx >= 0 && gy >= 0 &&
+        gx < static_cast<int>(grid.width) && gy < static_cast<int>(grid.height)) {
+        const std::size_t index = grid_index(
+            static_cast<std::uint32_t>(gx), static_cast<std::uint32_t>(gy), grid.width);
+
+        // Never apply free evidence to this beam's occupied endpoint cell.
+        if (beam.hit && endpoint_inside &&
+            gx == static_cast<int>(end_gx) && gy == static_cast<int>(end_gy)) {
+            break;
+        }
+
+        const double t_next = fmin(t_max_x, t_max_y);
+        const double t_exit = fmin(t_next, beam.range);
+        if (t_exit > t_enter) {
+            atomicAdd(&scores[index], FREE_UPDATE);
+        }
+
+        if (t_next >= beam.range) {
+            break;
+        }
+
+        // Decide both crossings before modifying either distance.
+        const bool cross_x = t_max_x <= t_max_y;
+        const bool cross_y = t_max_y <= t_max_x;
+        if (cross_x) {
+            gx += step_x;
+            t_max_x += t_delta_x;
+        }
+        if (cross_y) {
+            gy += step_y;
+            t_max_y += t_delta_y;
+        }
+        t_enter = t_next;
+    }
+
+    if (beam.hit && endpoint_inside) {
+        const std::size_t index = grid_index(end_gx, end_gy, grid.width);
+        atomicAdd(&scores[index], HIT_UPDATE);
+    }
+}
+
 std::vector<float> integrate_beams_gpu(GpuWorkspace& workspace, const std::vector<BeamInput>& beams, float &kernel_ms)
 {   
     if (beams.size() > workspace.beam_capacity) {
@@ -176,7 +271,7 @@ std::vector<float> integrate_beams_gpu(GpuWorkspace& workspace, const std::vecto
 
     check(cudaEventRecord(workspace.start));
 
-    integrate_beams_kernel<<<block_count, threads_per_block>>>(workspace.grid, workspace.device_beams, beams.size(), workspace.device_scores);
+    dda_integrate_beams_kernel<<<block_count, threads_per_block>>>(workspace.grid, workspace.device_beams, beams.size(), workspace.device_scores);
 
     check(cudaGetLastError());
     check(cudaEventRecord(workspace.stop));
