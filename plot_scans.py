@@ -21,7 +21,13 @@ from matplotlib.patches import Rectangle
 WORLD_WIDTH = 10.0
 WORLD_HEIGHT = 10.0
 WALL_THICKNESS = 1.0
-OBSTACLES = [(5.0, 5.0, 1.0, 1.0)]
+OBSTACLES = [
+    (5.0, 5.0, 1.0, 1.0),
+    (3.5, 3.5, 0.5, 3.0),
+    (6.5, 3.5, 0.5, 1.0),
+    (4.5, 6.5, 2.0, 0.5),
+]
+# OBSTACLES = [(5.0, 5.0, 1.0, 1.0)]
 
 
 def read_scans(csv_file):

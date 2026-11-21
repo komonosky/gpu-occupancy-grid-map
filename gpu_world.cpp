@@ -455,6 +455,7 @@ int main()
     const double world_width = w * res;
     const double world_height = h * res;
     constexpr double wall_thickness = 1.0;  // meters
+    constexpr bool cluttered_scene = true;
 
     for (std::uint32_t gy = 0; gy < h; ++gy) {
         for (std::uint32_t gx = 0; gx < w; ++gx) {
@@ -465,8 +466,15 @@ int main()
             const bool wall = x < wall_thickness || x >=world_width - wall_thickness ||
                               y < wall_thickness || y >= world_height - wall_thickness;
 
-            const bool obstacle = x >= 5.0 && x < 6.0 && 
-                                  y >= 5.0 && y < 6.0;
+            const bool original_obstacle = x >= 5.0 && x < 6.0 && 
+                                           y >= 5.0 && y < 6.0;
+            
+            const bool extra_obstacles = 
+                (x >=3.5 && x < 4.0 && y >= 3.5 && y < 6.5) ||
+                (x >= 6.5 && x < 7.0 && y >= 3.5 && y < 4.5) ||
+                (x >= 4.5 && x < 6.5 && y >= 6.5 && y < 7.0);
+            
+            const bool obstacle = original_obstacle || (cluttered_scene && extra_obstacles);
 
             map.setCellState(gx, gy, (wall || obstacle) ? CellState::OCCUPIED : CellState::FREE);
         }
