@@ -20,7 +20,7 @@ from matplotlib.patches import Rectangle
 # Match the current world.cpp geometry, in meters.
 WORLD_WIDTH = 10.0
 WORLD_HEIGHT = 10.0
-CELL_SIZE = 0.2
+WALL_THICKNESS = 1.0
 OBSTACLES = [(5.0, 5.0, 1.0, 1.0)]
 
 
@@ -76,10 +76,10 @@ def draw_scan(ax, scan_id, beams):
     robot_y = beams[0]["robot_y"]
     heading = beams[0]["heading"]
     walls = [
-        (0, 0, WORLD_WIDTH, CELL_SIZE),
-        (0, WORLD_HEIGHT - CELL_SIZE, WORLD_WIDTH, CELL_SIZE),
-        (0, 0, CELL_SIZE, WORLD_HEIGHT),
-        (WORLD_WIDTH - CELL_SIZE, 0, CELL_SIZE, WORLD_HEIGHT),
+        (0, 0, WORLD_WIDTH, WALL_THICKNESS),
+        (0, WORLD_HEIGHT - WALL_THICKNESS, WORLD_WIDTH, WALL_THICKNESS),
+        (0, 0, WALL_THICKNESS, WORLD_HEIGHT),
+        (WORLD_WIDTH - WALL_THICKNESS, 0, WALL_THICKNESS, WORLD_HEIGHT),
     ]
     for i, (x, y, width, height) in enumerate(walls + OBSTACLES):
         ax.add_patch(Rectangle(
@@ -152,10 +152,33 @@ def main():
             scans = read_scans(csv_file)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    fig = plot_scans(scans)
+
+    # Select four scans distributed around the recorded route
+    scan_ids = sorted(scans)
+    display_count = min(4, len(scan_ids))
+
+    selected_ids = [scan_ids[i * len(scan_ids) // display_count] for i in range(display_count)]
+    selected_scans = {
+        scan_id: scans[scan_id] for scan_id in selected_ids
+    }
+
+    fig = plot_scans(selected_scans)
+    fig.suptitle(f"{display_count} representative scans from {len(scans)} poses", fontsize=16)
+
+    # Show the full robot route
+    path_x = [scans[i][0]["robot_x"] for i in scan_ids]
+    path_y = [scans[i][0]["robot_y"] for i in scan_ids]
+
+    for ax in fig.axes:
+        ax.plot(path_x, path_y, "--", color="darkgreen", linewidth=1, label="Robot path")
+        ax.legend(loc="upper left", fontsize=8)
+    
     fig.savefig(args.output, dpi=150)
     total = sum(len(beams) for beams in scans.values())
-    print(f"Saved {args.output.resolve()} ({len(scans)} scans, {total} beams)")
+    print(
+        f"Saved {args.output.resolve()} "
+        f"({display_count} of {len(scans)} scans shown)"
+    )
     if any(beams[0]["heading"] is None for beams in scans.values()):
         print("Robot Heading was not exported; heading arrows are omitted.")
     if args.show:
