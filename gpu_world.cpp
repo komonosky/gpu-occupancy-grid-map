@@ -677,9 +677,6 @@ int main()
     // std::cout << "Estimated map after scans:\n";
     // estimated_map.visualize();
 
-    // To run: nvcc -O2 -std=c++17 gpu_world.cpp kernel.cu -o occupancy_gpu
-    // nvcc -O2 -std=c++17 --fmad=false -Xcompiler=-ffp-contract=off gpu_world.cpp kernel.cu -o occupancy_gpu_check
-
     return 0;
 }
 
